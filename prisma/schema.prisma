@@ -1,0 +1,197 @@
+// prisma/schema.prisma
+// 科学记忆 — 数据模型
+// 设计原则:Word(语言内容) 与 Card(调度状态) 分离;FSRS 维护每张卡独立调度。
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── Auth (NextAuth + Prisma Adapter) ─────────────────────────────
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+
+  // ── 应用层用户配置 ──
+  fsrsParams       Json? // 优化后的 FSRS 权重 w[];null 则用默认参数
+  retention        Float    @default(0.9) // 目标记忆保持率 (0.8~0.95)
+  dailyNewLimit    Int      @default(15) // 每日新词上限
+  dailyReviewLimit Int      @default(200) // 每日复习上限
+  streak           Int      @default(0) // 连续打卡天数
+  lastStudiedAt    DateTime?
+  createdAt        DateTime @default(now())
+
+  accounts   Account[]
+  sessions   Session[]
+  words      Word[]
+  cards      Card[]
+  reviewLogs ReviewLog[]
+  tags       Tag[]
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// ───────────────────────────── 单词本体(语言内容,与调度无关) ─────────────────────────────
+
+model Word {
+  id           String     @id @default(cuid())
+  userId       String
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  term         String // 英文单词本体
+  phonetic     String? // 音标 /ˈfəʊnetɪk/
+  audioUrl     String? // 发音音频 URL(来自 dictionary API)
+  definition   String     @db.Text // 中文释义(可编辑)
+  partOfSpeech String? // 词性 n./v./adj.
+  examples     Json       @default("[]") // 例句数组 [{en, zh}]
+  userContext  String?    @db.Text // ⭐ 用户遇到该词时的真实语境(记忆关键)
+  source       WordSource @default(MANUAL)
+  isArchived   Boolean    @default(false) // 软删除
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  cards Card[]
+  tags  TagsOnWords[]
+
+  @@unique([userId, term]) // 同一用户不可重复录入同一个词
+  @@index([userId, isArchived])
+}
+
+enum WordSource {
+  MANUAL
+  CSV_IMPORT
+  API
+}
+
+// ───────────────────────────── 核心调度表:一个 Word 拆成多张 Card ─────────────────────────────
+
+model Card {
+  id        String        @id @default(cuid())
+  userId    String
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  wordId    String
+  word      Word          @relation(fields: [wordId], references: [id], onDelete: Cascade)
+  direction CardDirection // EN_TO_ZH / ZH_TO_EN
+
+  // ── FSRS 状态字段(由 ts-fsrs 维护)──
+  state         CardState @default(New) // New/Learning/Review/Relearning
+  difficulty    Float     @default(0) // FSRS 难度 D
+  stability     Float     @default(0) // FSRS 稳定性 S(天数)
+  due           DateTime  @default(now()) // ⭐ 下次复习时间戳
+  lastReview    DateTime?
+  reps          Int       @default(0) // 总复习次数
+  lapses        Int       @default(0) // 遗忘次数
+  scheduledDays Int       @default(0) // 本次安排的间隔天数
+  learningSteps Int       @default(0) // learning/relearning 内部步数
+
+  reviewLogs ReviewLog[]
+
+  @@unique([wordId, direction]) // 每个词每个方向唯一一张卡
+  @@index([userId, due, state]) // ⭐ 最关键:按"用户+到期时间+状态"取队列
+}
+
+enum CardDirection {
+  EN_TO_ZH // 看英文想中文
+  ZH_TO_EN // 看中文想英文
+}
+
+enum CardState {
+  New
+  Learning
+  Review
+  Relearning
+  // 注:Mastered 不入库,由 stability > 阈值 在查询时派生
+}
+
+// ───────────────────────────── 复习日志(统计 + FSRS 优化 + 撤销) ─────────────────────────────
+
+model ReviewLog {
+  id         String     @id @default(cuid())
+  userId     String
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cardId     String
+  card       Card       @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  rating     Int // 1=Again 2=Hard 3=Good 4=Easy
+  reviewMode ReviewMode
+
+  // 评分前状态快照(优化器需要,且支持"撤销")
+  stateBefore      CardState
+  difficultyBefore Float
+  stabilityBefore  Float
+  dueBefore        DateTime
+  scheduledDays    Int
+  elapsedDays      Int // 距上次复习实际过了多少天
+  reviewedAt       DateTime  @default(now())
+
+  @@index([userId, reviewedAt])
+  @@index([cardId, reviewedAt])
+}
+
+enum ReviewMode {
+  FLASHCARD
+  SPELLING
+  CLOZE
+}
+
+// ───────────────────────────── 标签 ─────────────────────────────
+
+model Tag {
+  id     String        @id @default(cuid())
+  userId String
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name   String // "工作邮件"/"雅思阅读"
+  color  String        @default("#7c8a72")
+  words  TagsOnWords[]
+
+  @@unique([userId, name])
+}
+
+model TagsOnWords {
+  wordId String
+  word   Word   @relation(fields: [wordId], references: [id], onDelete: Cascade)
+  tagId  String
+  tag    Tag    @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([wordId, tagId])
+  @@index([tagId])
+}

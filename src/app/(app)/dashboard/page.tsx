@@ -1,0 +1,8 @@
+// src/app/(app)/dashboard/page.tsx
+import DashboardView from "@/components/dashboard/DashboardView";
+
+export const dynamic = "force-dynamic";
+
+export default function DashboardPage() {
+  return <DashboardView />;
+}
